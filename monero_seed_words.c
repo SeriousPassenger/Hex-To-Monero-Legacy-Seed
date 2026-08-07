@@ -4,9 +4,11 @@
     Convert between hexadecimal values and Monero legacy 25-word mnemonic seeds.
 
     Forward integer mode, default:
-      Treat input as a mathematical hexadecimal integer n, where:
+      Treat input as a mathematical hexadecimal Monero private scalar n, where:
 
-          0 <= n < 2^256
+          1 <= n < l
+
+      and l is the Ed25519 subgroup order.
 
       The integer is encoded as Monero's 32-byte little-endian private-key
       representation before conversion to legacy seed words.
@@ -14,6 +16,16 @@
     Forward raw-key mode:
       --raw-key treats input as an already-encoded 32-byte / 64-hex-character
       Monero key/seed byte string and preserves byte order exactly.
+
+    Invalid-key override:
+      --allow-invalid-key permits zero or a value >= l to be encoded or decoded
+      anyway.
+      Monero reduces such legacy-seed bytes modulo l while restoring, so the
+      restored spend key can differ from the supplied bytes.
+
+    Random mode:
+      --random creates an unbiased, nonzero scalar using the operating system
+      CSPRNG and Monero's accept-below-15*l, reduce-modulo-l procedure.
 
     Reverse modes:
       --reverse decodes a 25-word seed and prints the canonical mathematical
@@ -82,6 +94,12 @@ typedef enum {
 } InputMode;
 
 typedef enum {
+    SCALAR_VALID,
+    SCALAR_ZERO,
+    SCALAR_NOT_CANONICAL
+} ScalarValidity;
+
+typedef enum {
     REVERSE_OUTPUT_INTEGER,
     REVERSE_OUTPUT_RAW_KEY
 } ReverseOutputMode;
@@ -95,6 +113,13 @@ static int hex_value(unsigned char c);
 static const unsigned char *skip_leading_space_and_optional_0x(const unsigned char *p);
 static int parse_hex_integer_le32(const char *input, uint8_t out[SEED_BYTES], char *err, size_t err_len);
 static int parse_raw_key_hex32(const char *input, uint8_t out[SEED_BYTES], char *err, size_t err_len);
+static int compare_le32(const uint8_t left[SEED_BYTES], const uint8_t right[SEED_BYTES]);
+static int scalar_is_zero(const uint8_t scalar[SEED_BYTES]);
+static ScalarValidity private_spend_key_validity(const uint8_t scalar[SEED_BYTES]);
+static void subtract_le32(uint8_t value[SEED_BYTES], const uint8_t subtrahend[SEED_BYTES]);
+static void reduce_mod_subgroup_order(uint8_t value[SEED_BYTES]);
+static int generate_random_private_spend_key(uint8_t out[SEED_BYTES], char *err, size_t err_len);
+static void report_invalid_private_spend_key(ScalarValidity validity, int allow_invalid_key, int reverse_mode);
 static uint32_t load_u32_le(const uint8_t bytes[4]);
 static void store_u32_le(uint32_t value, uint8_t out[4]);
 static uint32_t crc32_update(uint32_t crc, const unsigned char *data, size_t len);
@@ -109,33 +134,68 @@ static int print_word_indices(const uint16_t indices[MONERO_LEGACY_TOTAL_WORDS])
 static int print_raw_key_hex(const uint8_t seed[SEED_BYTES]);
 static int print_integer_hex_from_le32(const uint8_t seed[SEED_BYTES]);
 static int run_self_test(void);
-static int run_forward(InputMode mode, const char *input);
-static int run_reverse(ReverseOutputMode output_mode, int argc, char **argv, int start_arg);
+static int run_forward(InputMode mode, const char *input, int allow_invalid_key);
+static int run_random(void);
+static int run_reverse(ReverseOutputMode output_mode, int argc, char **argv, int start_arg, int allow_invalid_key);
+
+/*
+ * Ed25519 subgroup order, little endian:
+ *
+ *   l = 2^252 + 27742317777372353535851937790883648493
+ *     = 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed
+ */
+static const uint8_t ED25519_SUBGROUP_ORDER_LE[SEED_BYTES] = {
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+    0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+};
+
+/* 15*l, little endian. Monero accepts random candidates below this limit. */
+static const uint8_t RANDOM_SCALAR_LIMIT_LE[SEED_BYTES] = {
+    0xe3, 0x6a, 0x67, 0x72, 0x8b, 0xce, 0x13, 0x29,
+    0x8f, 0x30, 0x82, 0x8c, 0x0b, 0xa4, 0x10, 0x39,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0
+};
 
 static void usage(const char *program_name) {
     fprintf(
         stderr,
         "Usage:\n"
-        "  %s [--integer] <hex-integer>\n"
-        "  %s --raw-key <64-hex-character-monero-key>\n"
-        "  %s --reverse <25-word-seed>\n"
-        "  %s --reverse-raw <25-word-seed>\n"
+        "  %s [--allow-invalid-key] [--integer] <hex-integer>\n"
+        "  %s [--allow-invalid-key] --raw-key <64-hex-character-monero-key>\n"
+        "  %s --random\n"
+        "  %s --reverse [--allow-invalid-key] <25-word-seed>\n"
+        "  %s --reverse-raw [--allow-invalid-key] <25-word-seed>\n"
         "  %s --self-test\n\n"
         "Modes:\n"
-        "  --integer     Treat input as a mathematical hex integer in the range 0 <= n < 2^256.\n"
-        "                This is the default. The integer is encoded as Monero's 32-byte\n"
-        "                little-endian private-key byte representation before word encoding.\n"
+        "  --integer     Treat input as a mathematical hex integer. This is the default.\n"
+        "                A valid private spend key must satisfy 1 <= n < l, where l is the\n"
+        "                Ed25519 subgroup order. It is encoded as 32 little-endian bytes.\n"
         "  --raw-key     Treat input as an already-encoded 32-byte Monero key/seed hex string.\n"
-        "                This mode requires exactly 64 hex digits and preserves byte order.\n"
+        "                This mode requires exactly 64 hex digits, preserves byte order, and\n"
+        "                interprets the scalar as little endian for validity checking.\n"
+        "  --allow-invalid-key\n"
+        "                Encode or decode zero or a non-canonical scalar anyway, with a\n"
+        "                warning. With reverse modes, place this flag after the mode. Monero\n"
+        "                reduces legacy-seed bytes modulo l during wallet restoration.\n"
+        "  --random      Generate an unbiased nonzero private scalar using the OS CSPRNG and\n"
+        "                print its 25-word legacy mnemonic. No input key is accepted.\n"
         "  --reverse     Decode a 25-word seed and print the canonical integer hex.\n"
         "                This is the inverse of default integer mode.\n"
         "  --reverse-raw Decode a 25-word seed and print the raw 64-character key hex.\n\n"
         "Examples:\n"
-        "  %s 0\n"
+        "  %s 1\n"
         "  %s 1f3ac8\n"
         "  %s --raw-key c83a1f0000000000000000000000000000000000000000000000000000000000\n"
+        "  %s --allow-invalid-key 0\n"
+        "  %s --random\n"
         "  %s --reverse \"word1 word2 ... word25\"\n"
         "  %s --reverse-raw word1 word2 ... word25\n",
+        program_name,
+        program_name,
+        program_name,
         program_name,
         program_name,
         program_name,
@@ -369,6 +429,175 @@ static int parse_raw_key_hex32(const char *input, uint8_t out[SEED_BYTES], char 
 
     secure_memzero(digits, sizeof(digits));
     return 1;
+}
+
+static int compare_le32(const uint8_t left[SEED_BYTES], const uint8_t right[SEED_BYTES]) {
+    int i;
+
+    for (i = SEED_BYTES - 1; i >= 0; i--) {
+        if (left[i] < right[i]) {
+            return -1;
+        }
+        if (left[i] > right[i]) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int scalar_is_zero(const uint8_t scalar[SEED_BYTES]) {
+    size_t i;
+    uint8_t combined = 0u;
+
+    for (i = 0u; i < SEED_BYTES; i++) {
+        combined = (uint8_t)(combined | scalar[i]);
+    }
+
+    return combined == 0u;
+}
+
+static ScalarValidity private_spend_key_validity(const uint8_t scalar[SEED_BYTES]) {
+    if (scalar_is_zero(scalar)) {
+        return SCALAR_ZERO;
+    }
+
+    if (compare_le32(scalar, ED25519_SUBGROUP_ORDER_LE) >= 0) {
+        return SCALAR_NOT_CANONICAL;
+    }
+
+    return SCALAR_VALID;
+}
+
+static void subtract_le32(uint8_t value[SEED_BYTES], const uint8_t subtrahend[SEED_BYTES]) {
+    size_t i;
+    unsigned int borrow = 0u;
+
+    for (i = 0u; i < SEED_BYTES; i++) {
+        unsigned int minuend = (unsigned int)value[i];
+        unsigned int amount = (unsigned int)subtrahend[i] + borrow;
+
+        value[i] = (uint8_t)(minuend - amount);
+        borrow = minuend < amount ? 1u : 0u;
+    }
+}
+
+static void reduce_mod_subgroup_order(uint8_t value[SEED_BYTES]) {
+    while (compare_le32(value, ED25519_SUBGROUP_ORDER_LE) >= 0) {
+        subtract_le32(value, ED25519_SUBGROUP_ORDER_LE);
+    }
+}
+
+static int generate_random_private_spend_key(uint8_t out[SEED_BYTES], char *err, size_t err_len) {
+    FILE *random_file;
+    int success = 0;
+
+    memset(out, 0, SEED_BYTES);
+
+    random_file = fopen("/dev/urandom", "rb");
+    if (random_file == NULL) {
+        set_error(err, err_len, "could not open operating-system CSPRNG at /dev/urandom");
+        return 0;
+    }
+
+    for (;;) {
+        size_t offset = 0u;
+
+        while (offset < SEED_BYTES) {
+            size_t received = fread(out + offset, 1u, SEED_BYTES - offset, random_file);
+
+            if (received == 0u) {
+                if (ferror(random_file)) {
+                    set_error(err, err_len, "failed while reading from /dev/urandom");
+                } else {
+                    set_error(err, err_len, "unexpected end of file while reading /dev/urandom");
+                }
+                goto cleanup;
+            }
+
+            offset += received;
+        }
+
+        /* Match Monero random32_unbiased: accept below 15*l, reduce, reject zero. */
+        if (compare_le32(out, RANDOM_SCALAR_LIMIT_LE) >= 0) {
+            secure_memzero(out, SEED_BYTES);
+            continue;
+        }
+
+        reduce_mod_subgroup_order(out);
+
+        if (!scalar_is_zero(out)) {
+            success = 1;
+            break;
+        }
+    }
+
+cleanup:
+    if (fclose(random_file) != 0 && success) {
+        set_error(err, err_len, "failed to close /dev/urandom after reading random bytes");
+        success = 0;
+    }
+
+    if (!success) {
+        secure_memzero(out, SEED_BYTES);
+    }
+
+    return success;
+}
+
+static void report_invalid_private_spend_key(
+    ScalarValidity validity,
+    int allow_invalid_key,
+    int reverse_mode
+) {
+    const char *reason = validity == SCALAR_ZERO
+        ? "the scalar is zero"
+        : "the little-endian scalar is greater than or equal to the Ed25519 subgroup order l";
+
+    fprintf(stderr, "warning: input is not a valid Monero private spend key: %s\n", reason);
+    fprintf(
+        stderr,
+        "warning: valid private spend keys satisfy 1 <= scalar < "
+        "0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed\n"
+    );
+
+    if (!allow_invalid_key) {
+        fprintf(
+            stderr,
+            reverse_mode
+                ? "error: refusing to output a decoded invalid private spend key\n"
+                : "error: refusing to generate a mnemonic from the invalid key\n"
+        );
+        fprintf(
+            stderr,
+            reverse_mode
+                ? "error: place --allow-invalid-key after the reverse mode to output the exact "
+                  "decoded value anyway\n"
+                : "error: use --allow-invalid-key to encode the exact bytes anyway, or --random "
+                  "to generate a fresh valid key\n"
+        );
+        return;
+    }
+
+    fprintf(
+        stderr,
+        reverse_mode
+            ? "warning: --allow-invalid-key was specified; outputting the exact decoded value anyway\n"
+            : "warning: --allow-invalid-key was specified; encoding the exact bytes anyway\n"
+    );
+    if (validity == SCALAR_ZERO) {
+        fprintf(
+            stderr,
+            "warning: Monero's legacy restore reduction leaves zero unchanged; this is not a "
+            "safe or usable private spend key\n"
+        );
+    } else {
+        fprintf(
+            stderr,
+            "warning: Monero reduces restored legacy-seed bytes modulo l, so the wallet's "
+            "actual spend key and canonical mnemonic will differ\n"
+        );
+    }
 }
 
 static uint32_t load_u32_le(const uint8_t bytes[4]) {
@@ -871,6 +1100,59 @@ static int run_self_test(void) {
         return 0;
     }
 
+    if (private_spend_key_validity(seed) != SCALAR_VALID) {
+        fprintf(stderr, "error: valid scalar classification self-test failed\n");
+        return 0;
+    }
+
+    if (!parse_raw_key_hex32(
+            "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+            seed_raw,
+            err,
+            sizeof(err)
+        ) || private_spend_key_validity(seed_raw) != SCALAR_VALID) {
+        fprintf(stderr, "error: l-1 scalar classification self-test failed\n");
+        return 0;
+    }
+
+    if (!parse_raw_key_hex32(
+            "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+            seed_raw,
+            err,
+            sizeof(err)
+        ) || private_spend_key_validity(seed_raw) != SCALAR_NOT_CANONICAL) {
+        fprintf(stderr, "error: l scalar classification self-test failed\n");
+        return 0;
+    }
+
+    memcpy(seed_decoded, seed_raw, sizeof(seed_decoded));
+    reduce_mod_subgroup_order(seed_decoded);
+    if (!scalar_is_zero(seed_decoded)) {
+        fprintf(stderr, "error: l modulo l reduction self-test failed\n");
+        return 0;
+    }
+
+    if (!parse_raw_key_hex32(
+            "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+            seed_decoded,
+            err,
+            sizeof(err)
+        )) {
+        fprintf(stderr, "error: l+1 parse self-test failed: %s\n", err);
+        return 0;
+    }
+    reduce_mod_subgroup_order(seed_decoded);
+    if (seed_decoded[0] != 1u) {
+        fprintf(stderr, "error: l+1 modulo l reduction self-test failed\n");
+        return 0;
+    }
+    for (i = 1u; i < SEED_BYTES; i++) {
+        if (seed_decoded[i] != 0u) {
+            fprintf(stderr, "error: l+1 modulo l reduction high-byte self-test failed\n");
+            return 0;
+        }
+    }
+
     seed_bytes_to_word_indices(seed, indices);
 
     if (!verify_seed_checksum(indices, err, sizeof(err))) {
@@ -889,6 +1171,10 @@ static int run_self_test(void) {
     }
 
     memset(seed, 0, sizeof(seed));
+    if (private_spend_key_validity(seed) != SCALAR_ZERO) {
+        fprintf(stderr, "error: zero scalar classification self-test failed\n");
+        return 0;
+    }
     seed_bytes_to_word_indices(seed, indices);
 
     for (i = 0u; i < MONERO_LEGACY_TOTAL_WORDS; i++) {
@@ -930,10 +1216,11 @@ static int run_self_test(void) {
     return 1;
 }
 
-static int run_forward(InputMode mode, const char *input) {
+static int run_forward(InputMode mode, const char *input, int allow_invalid_key) {
     uint8_t seed[SEED_BYTES];
     uint16_t indices[MONERO_LEGACY_TOTAL_WORDS];
     char err[ERROR_TEXT_MAX];
+    ScalarValidity validity;
     int status = EXIT_FAILURE;
 
     memset(seed, 0, sizeof(seed));
@@ -948,6 +1235,14 @@ static int run_forward(InputMode mode, const char *input) {
     } else {
         if (!parse_raw_key_hex32(input, seed, err, sizeof(err))) {
             fprintf(stderr, "error: %s\n", err);
+            goto cleanup;
+        }
+    }
+
+    validity = private_spend_key_validity(seed);
+    if (validity != SCALAR_VALID) {
+        report_invalid_private_spend_key(validity, allow_invalid_key, 0);
+        if (!allow_invalid_key) {
             goto cleanup;
         }
     }
@@ -969,10 +1264,54 @@ cleanup:
     return status;
 }
 
-static int run_reverse(ReverseOutputMode output_mode, int argc, char **argv, int start_arg) {
+static int run_random(void) {
     uint8_t seed[SEED_BYTES];
     uint16_t indices[MONERO_LEGACY_TOTAL_WORDS];
     char err[ERROR_TEXT_MAX];
+    int status = EXIT_FAILURE;
+
+    memset(seed, 0, sizeof(seed));
+    memset(indices, 0, sizeof(indices));
+    memset(err, 0, sizeof(err));
+
+    if (!generate_random_private_spend_key(seed, err, sizeof(err))) {
+        fprintf(stderr, "error: %s\n", err);
+        goto cleanup;
+    }
+
+    if (private_spend_key_validity(seed) != SCALAR_VALID) {
+        fprintf(stderr, "error: internal error: random generator produced an invalid scalar\n");
+        goto cleanup;
+    }
+
+    seed_bytes_to_word_indices(seed, indices);
+
+    if (!print_word_indices(indices)) {
+        fprintf(stderr, "error: failed to write mnemonic to stdout\n");
+        goto cleanup;
+    }
+
+    status = EXIT_SUCCESS;
+
+cleanup:
+    secure_memzero(seed, sizeof(seed));
+    secure_memzero(indices, sizeof(indices));
+    secure_memzero(err, sizeof(err));
+
+    return status;
+}
+
+static int run_reverse(
+    ReverseOutputMode output_mode,
+    int argc,
+    char **argv,
+    int start_arg,
+    int allow_invalid_key
+) {
+    uint8_t seed[SEED_BYTES];
+    uint16_t indices[MONERO_LEGACY_TOTAL_WORDS];
+    char err[ERROR_TEXT_MAX];
+    ScalarValidity validity;
     int status = EXIT_FAILURE;
 
     memset(seed, 0, sizeof(seed));
@@ -987,6 +1326,14 @@ static int run_reverse(ReverseOutputMode output_mode, int argc, char **argv, int
     if (!word_indices_to_seed_bytes(indices, seed, err, sizeof(err))) {
         fprintf(stderr, "error: %s\n", err);
         goto cleanup;
+    }
+
+    validity = private_spend_key_validity(seed);
+    if (validity != SCALAR_VALID) {
+        report_invalid_private_spend_key(validity, allow_invalid_key, 1);
+        if (!allow_invalid_key) {
+            goto cleanup;
+        }
     }
 
     if (output_mode == REVERSE_OUTPUT_INTEGER) {
@@ -1012,45 +1359,115 @@ cleanup:
 }
 
 int main(int argc, char **argv) {
+    InputMode forward_mode = INPUT_MODE_INTEGER;
+    const char *forward_input = NULL;
+    int allow_invalid_key = 0;
+    int forward_mode_was_set = 0;
+    int i;
+
     if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
         return run_self_test() ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     if (argc >= 3 && strcmp(argv[1], "--reverse") == 0) {
+        int reverse_start_arg = 2;
+        int reverse_allow_invalid_key = 0;
+
+        if (strcmp(argv[2], "--allow-invalid-key") == 0) {
+            reverse_start_arg = 3;
+            reverse_allow_invalid_key = 1;
+        }
+
         if (!validate_wordlist()) {
             return EXIT_FAILURE;
         }
-        return run_reverse(REVERSE_OUTPUT_INTEGER, argc, argv, 2);
+        return run_reverse(
+            REVERSE_OUTPUT_INTEGER,
+            argc,
+            argv,
+            reverse_start_arg,
+            reverse_allow_invalid_key
+        );
     }
 
     if (argc >= 3 && strcmp(argv[1], "--reverse-raw") == 0) {
+        int reverse_start_arg = 2;
+        int reverse_allow_invalid_key = 0;
+
+        if (strcmp(argv[2], "--allow-invalid-key") == 0) {
+            reverse_start_arg = 3;
+            reverse_allow_invalid_key = 1;
+        }
+
         if (!validate_wordlist()) {
             return EXIT_FAILURE;
         }
-        return run_reverse(REVERSE_OUTPUT_RAW_KEY, argc, argv, 2);
+        return run_reverse(
+            REVERSE_OUTPUT_RAW_KEY,
+            argc,
+            argv,
+            reverse_start_arg,
+            reverse_allow_invalid_key
+        );
     }
 
-    if (argc == 2) {
+    if (argc == 2 && strcmp(argv[1], "--random") == 0) {
         if (!validate_wordlist()) {
             return EXIT_FAILURE;
         }
-        return run_forward(INPUT_MODE_INTEGER, argv[1]);
+        return run_random();
     }
 
-    if (argc == 3 && strcmp(argv[1], "--integer") == 0) {
-        if (!validate_wordlist()) {
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--allow-invalid-key") == 0) {
+            if (allow_invalid_key) {
+                fprintf(stderr, "error: --allow-invalid-key was specified more than once\n");
+                usage(argv[0]);
+                return EXIT_FAILURE;
+            }
+            allow_invalid_key = 1;
+            continue;
+        }
+
+        if (strcmp(argv[i], "--integer") == 0 || strcmp(argv[i], "--raw-key") == 0) {
+            InputMode requested_mode = strcmp(argv[i], "--integer") == 0
+                ? INPUT_MODE_INTEGER
+                : INPUT_MODE_RAW_KEY;
+
+            if (forward_mode_was_set) {
+                fprintf(stderr, "error: specify only one of --integer and --raw-key\n");
+                usage(argv[0]);
+                return EXIT_FAILURE;
+            }
+
+            forward_mode = requested_mode;
+            forward_mode_was_set = 1;
+            continue;
+        }
+
+        if (argv[i][0] == '-') {
+            fprintf(stderr, "error: unknown or misplaced option: %s\n", argv[i]);
+            usage(argv[0]);
             return EXIT_FAILURE;
         }
-        return run_forward(INPUT_MODE_INTEGER, argv[2]);
-    }
 
-    if (argc == 3 && strcmp(argv[1], "--raw-key") == 0) {
-        if (!validate_wordlist()) {
+        if (forward_input != NULL) {
+            fprintf(stderr, "error: forward mode accepts exactly one hexadecimal input\n");
+            usage(argv[0]);
             return EXIT_FAILURE;
         }
-        return run_forward(INPUT_MODE_RAW_KEY, argv[2]);
+
+        forward_input = argv[i];
     }
 
-    usage(argv[0]);
-    return EXIT_FAILURE;
+    if (forward_input == NULL) {
+        usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    if (!validate_wordlist()) {
+        return EXIT_FAILURE;
+    }
+
+    return run_forward(forward_mode, forward_input, allow_invalid_key);
 }
