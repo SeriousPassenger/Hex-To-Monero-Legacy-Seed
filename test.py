@@ -22,6 +22,10 @@ HEX_SEED_CHARS = 64
 MONERO_LEGACY_DATA_WORDS = 24
 MONERO_LEGACY_TOTAL_WORDS = 25
 MAX_UINT256 = (1 << 256) - 1
+ED25519_SUBGROUP_ORDER = (
+    (1 << 252) + 27742317777372353535851937790883648493
+)
+MAX_PRIVATE_SPEND_KEY = ED25519_SUBGROUP_ORDER - 1
 
 LINE = "=" * 100
 SUBLINE = "-" * 100
@@ -91,6 +95,22 @@ def check_equal(label: str, expected: str, actual: str) -> None:
             f"mismatch for {label}\n"
             f"expected: {expected}\n"
             f"actual:   {actual}"
+        )
+
+    detail("result", "OK", indent=4)
+
+
+def check_contains(label: str, expected_fragment: str, actual: str) -> None:
+    print()
+    detail(f"CHECK: {label}", "")
+    detail("expected fragment", expected_fragment, indent=4)
+    detail("actual", printable_output(actual), indent=4)
+
+    if expected_fragment not in actual:
+        fail(
+            f"missing expected fragment for {label}\n"
+            f"expected fragment: {expected_fragment}\n"
+            f"actual: {actual}"
         )
 
     detail("result", "OK", indent=4)
@@ -283,6 +303,21 @@ def int_to_raw_key_hex(n: int) -> str:
 def raw_key_hex_to_int_hex(raw_hex: str) -> str:
     n = int.from_bytes(bytes.fromhex(raw_hex), byteorder="little")
     return canonical_int_hex(n)
+
+
+def is_valid_private_spend_key_int(n: int) -> bool:
+    return 1 <= n < ED25519_SUBGROUP_ORDER
+
+
+def is_valid_private_spend_key_raw(raw_hex: str) -> bool:
+    raw = bytes.fromhex(raw_hex)
+
+    if len(raw) != SEED_BYTES:
+        return False
+
+    return is_valid_private_spend_key_int(
+        int.from_bytes(raw, byteorder="little")
+    )
 
 
 def reference_checksum_details(
@@ -525,8 +560,8 @@ def test_known_zero_seed(
 
     actual_seed = stdout_line(
         run_cmd(
-            [str(bin_path), "--raw-key", raw_hex],
-            label="forward --raw-key zero",
+            [str(bin_path), "--allow-invalid-key", "--raw-key", raw_hex],
+            label="forward --raw-key zero with explicit invalid-key override",
             expect_success=True,
         )
     )
@@ -545,16 +580,16 @@ def test_known_zero_seed(
 
     reversed_raw = stdout_line(
         run_cmd(
-            [str(bin_path), "--reverse-raw", actual_seed],
-            label="program --reverse-raw zero seed",
+            [str(bin_path), "--reverse-raw", "--allow-invalid-key", actual_seed],
+            label="program --reverse-raw zero seed with explicit invalid-key override",
             expect_success=True,
         )
     )
 
     reversed_integer = stdout_line(
         run_cmd(
-            [str(bin_path), "--reverse", actual_seed],
-            label="program --reverse zero seed",
+            [str(bin_path), "--reverse", "--allow-invalid-key", actual_seed],
+            label="program --reverse zero seed with explicit invalid-key override",
             expect_success=True,
         )
     )
@@ -644,6 +679,8 @@ def test_integer_raw_equivalence_case(
     int_hex = canonical_int_hex(n)
     raw_hex = int_to_raw_key_hex(n)
     big_endian_32_byte_hex = n.to_bytes(SEED_BYTES, byteorder="big").hex()
+    is_valid_key = is_valid_private_spend_key_int(n)
+    override_args = [] if is_valid_key else ["--allow-invalid-key"]
 
     detail("integer decimal", n)
     detail("integer bit length", n.bit_length())
@@ -651,6 +688,8 @@ def test_integer_raw_equivalence_case(
     detail("32-byte big-endian integer hex", big_endian_32_byte_hex)
     detail("Monero raw key hex, little-endian", raw_hex)
     detail("Monero raw key bytes", grouped_hex_bytes(raw_hex))
+    detail("valid nonzero canonical private spend key", is_valid_key)
+    detail("forward override arguments", override_args if override_args else "<none>")
 
     expected_seed = reference_raw_hex_to_seed(
         raw_hex,
@@ -672,7 +711,7 @@ def test_integer_raw_equivalence_case(
 
     seed_from_default_integer = stdout_line(
         run_cmd(
-            [str(bin_path), int_hex],
+            [str(bin_path), *override_args, int_hex],
             label=f"case {case_number} forward default integer",
             expect_success=True,
         )
@@ -680,7 +719,7 @@ def test_integer_raw_equivalence_case(
 
     seed_from_explicit_integer = stdout_line(
         run_cmd(
-            [str(bin_path), "--integer", int_hex],
+            [str(bin_path), *override_args, "--integer", int_hex],
             label=f"case {case_number} forward --integer",
             expect_success=True,
         )
@@ -688,7 +727,7 @@ def test_integer_raw_equivalence_case(
 
     seed_from_raw = stdout_line(
         run_cmd(
-            [str(bin_path), "--raw-key", raw_hex],
+            [str(bin_path), *override_args, "--raw-key", raw_hex],
             label=f"case {case_number} forward --raw-key",
             expect_success=True,
         )
@@ -702,7 +741,7 @@ def test_integer_raw_equivalence_case(
 
     reversed_integer_quoted = stdout_line(
         run_cmd(
-            [str(bin_path), "--reverse", seed_from_default_integer],
+            [str(bin_path), "--reverse", *override_args, seed_from_default_integer],
             label=f"case {case_number} reverse quoted seed -> integer",
             expect_success=True,
         )
@@ -710,7 +749,7 @@ def test_integer_raw_equivalence_case(
 
     reversed_integer_split = stdout_line(
         run_cmd(
-            [str(bin_path), "--reverse", *seed_from_default_integer.split()],
+            [str(bin_path), "--reverse", *override_args, *seed_from_default_integer.split()],
             label=f"case {case_number} reverse split words -> integer",
             expect_success=True,
         )
@@ -718,7 +757,7 @@ def test_integer_raw_equivalence_case(
 
     reversed_raw_quoted = stdout_line(
         run_cmd(
-            [str(bin_path), "--reverse-raw", seed_from_default_integer],
+            [str(bin_path), "--reverse-raw", *override_args, seed_from_default_integer],
             label=f"case {case_number} reverse quoted seed -> raw key",
             expect_success=True,
         )
@@ -726,7 +765,7 @@ def test_integer_raw_equivalence_case(
 
     reversed_raw_split = stdout_line(
         run_cmd(
-            [str(bin_path), "--reverse-raw", *seed_from_default_integer.split()],
+            [str(bin_path), "--reverse-raw", *override_args, *seed_from_default_integer.split()],
             label=f"case {case_number} reverse split words -> raw key",
             expect_success=True,
         )
@@ -761,6 +800,8 @@ def test_integer_raw_equivalence(
         ("uint32 max", 0xFFFFFFFF),
         ("uint32 max plus one", 0x100000000),
         ("mixed 60-bit value", 0x123456789ABCDEF),
+        ("Ed25519 subgroup order minus one", MAX_PRIVATE_SPEND_KEY),
+        ("Ed25519 subgroup order", ED25519_SUBGROUP_ORDER),
         ("uint256 max", MAX_UINT256),
     ]
 
@@ -805,12 +846,19 @@ def test_leading_zero_integer_forms(bin_path: Path) -> None:
     for index, (given, expected_canonical) in enumerate(cases, start=1):
         subsection(f"LEADING-ZERO CASE {index}")
 
+        value = int(given, 16)
+        override_args = (
+            [] if is_valid_private_spend_key_int(value)
+            else ["--allow-invalid-key"]
+        )
+
         detail("input", given)
         detail("expected canonical integer hex after reverse", expected_canonical)
+        detail("forward override arguments", override_args if override_args else "<none>")
 
         seed = stdout_line(
             run_cmd(
-                [str(bin_path), given],
+                [str(bin_path), *override_args, given],
                 label=f"leading-zero case {index} forward",
                 expect_success=True,
             )
@@ -818,7 +866,7 @@ def test_leading_zero_integer_forms(bin_path: Path) -> None:
 
         reversed_integer = stdout_line(
             run_cmd(
-                [str(bin_path), "--reverse", seed],
+                [str(bin_path), "--reverse", *override_args, seed],
                 label=f"leading-zero case {index} reverse",
                 expect_success=True,
             )
@@ -840,6 +888,170 @@ def expect_rejection(bin_path: Path, args: list[str], label: str) -> None:
     detail("confirmed rejection stderr", printable_output(result.stderr))
 
 
+def test_private_spend_key_validation(
+    bin_path: Path,
+    words: list[str],
+    prefix_length: int,
+    show_chunk_details: bool,
+) -> None:
+    section("PRIVATE SPEND KEY SCALAR VALIDATION")
+
+    valid_cases = [
+        ("smallest valid scalar", 1),
+        ("largest valid scalar l-1", MAX_PRIVATE_SPEND_KEY),
+    ]
+
+    for label, value in valid_cases:
+        subsection(f"VALID BOUNDARY: {label}")
+        int_hex = canonical_int_hex(value)
+        raw_hex = int_to_raw_key_hex(value)
+
+        integer_result = run_cmd(
+            [str(bin_path), int_hex],
+            label=f"accept {label} in integer mode",
+            expect_success=True,
+        )
+        raw_result = run_cmd(
+            [str(bin_path), "--raw-key", raw_hex],
+            label=f"accept {label} in raw-key mode",
+            expect_success=True,
+        )
+
+        check_equal(
+            f"{label}: integer and raw-key modes agree",
+            stdout_line(integer_result),
+            stdout_line(raw_result),
+        )
+
+    invalid_cases = [
+        ("zero", 0),
+        ("exactly l", ED25519_SUBGROUP_ORDER),
+        ("l+1", ED25519_SUBGROUP_ORDER + 1),
+        ("uint256 maximum", MAX_UINT256),
+    ]
+
+    for label, value in invalid_cases:
+        subsection(f"INVALID BOUNDARY: {label}")
+        int_hex = canonical_int_hex(value)
+        raw_hex = int_to_raw_key_hex(value)
+        expected_seed = reference_raw_hex_to_seed(
+            raw_hex,
+            words,
+            prefix_length,
+            show_chunk_details,
+            label=f"forced invalid scalar: {label}",
+        )
+
+        rejected_integer = run_cmd(
+            [str(bin_path), int_hex],
+            label=f"reject {label} in default integer mode",
+            expect_success=False,
+        )
+        rejected_raw = run_cmd(
+            [str(bin_path), "--raw-key", raw_hex],
+            label=f"reject {label} in default raw-key mode",
+            expect_success=False,
+        )
+
+        check_equal(f"{label}: rejected integer stdout is empty", "", rejected_integer.stdout)
+        check_equal(f"{label}: rejected raw-key stdout is empty", "", rejected_raw.stdout)
+        check_contains(
+            f"{label}: integer rejection explains refusal",
+            "refusing to generate a mnemonic from the invalid key",
+            rejected_integer.stderr,
+        )
+        check_contains(
+            f"{label}: raw-key rejection explains override",
+            "use --allow-invalid-key",
+            rejected_raw.stderr,
+        )
+
+        forced_integer = run_cmd(
+            [str(bin_path), "--allow-invalid-key", int_hex],
+            label=f"force {label} in integer mode",
+            expect_success=True,
+        )
+        forced_raw = run_cmd(
+            [str(bin_path), "--raw-key", "--allow-invalid-key", raw_hex],
+            label=f"force {label} in raw-key mode with reversed option order",
+            expect_success=True,
+        )
+
+        check_equal(
+            f"{label}: forced integer output matches exact-byte reference",
+            expected_seed,
+            stdout_line(forced_integer),
+        )
+        check_equal(
+            f"{label}: forced raw-key output matches exact-byte reference",
+            expected_seed,
+            stdout_line(forced_raw),
+        )
+        check_contains(
+            f"{label}: forced mode emits warning",
+            "--allow-invalid-key was specified",
+            forced_integer.stderr,
+        )
+
+        rejected_reverse = run_cmd(
+            [str(bin_path), "--reverse-raw", expected_seed],
+            label=f"reject decoded {label} without reverse override",
+            expect_success=False,
+        )
+        check_equal(
+            f"{label}: rejected reverse stdout is empty",
+            "",
+            rejected_reverse.stdout,
+        )
+        check_contains(
+            f"{label}: reverse rejection explains override placement",
+            "place --allow-invalid-key after the reverse mode",
+            rejected_reverse.stderr,
+        )
+
+        forced_reverse = run_cmd(
+            [str(bin_path), "--reverse-raw", "--allow-invalid-key", expected_seed],
+            label=f"decode {label} with explicit reverse override",
+            expect_success=True,
+        )
+        check_equal(
+            f"{label}: forced reverse preserves exact bytes",
+            raw_hex,
+            stdout_line(forced_reverse),
+        )
+
+    pass_msg("private spend key scalar validation and override behavior passed")
+
+
+def test_random_generation(bin_path: Path) -> None:
+    section("RANDOM VALID PRIVATE SPEND KEY GENERATION")
+
+    generated = run_cmd(
+        [str(bin_path), "--random"],
+        label="generate random valid private spend key mnemonic",
+        expect_success=True,
+    )
+    seed = stdout_line(generated)
+    seed_words = seed.split()
+
+    check_equal("random mnemonic word count", str(MONERO_LEGACY_TOTAL_WORDS), str(len(seed_words)))
+    check_equal("random generation stderr", "", generated.stderr)
+
+    reversed_raw = run_cmd(
+        [str(bin_path), "--reverse-raw", seed],
+        label="decode random mnemonic to raw private spend key",
+        expect_success=True,
+    )
+    raw_hex = stdout_line(reversed_raw)
+
+    check_equal("random raw key hex length", str(HEX_SEED_CHARS), str(len(raw_hex)))
+    if not is_valid_private_spend_key_raw(raw_hex):
+        fail(f"--random produced a non-canonical or zero scalar: {raw_hex}")
+
+    detail("random scalar validity", "1 <= scalar < l")
+    pass_msg("random generation produced a valid nonzero canonical scalar")
+
+
 def test_rejection_cases(bin_path: Path, words: list[str]) -> None:
     section("REJECTION CASES")
 
@@ -854,6 +1066,9 @@ def test_rejection_cases(bin_path: Path, words: list[str]) -> None:
         (["--raw-key", "1f3ac8"], "raw-key too short"),
         (["--raw-key", "zz" * SEED_BYTES], "raw-key non-hex"),
         (["--raw-key", "00" * (SEED_BYTES + 1)], "raw-key too long"),
+        (["--random", "extra"], "random mode with an extra argument"),
+        (["--integer", "--raw-key", "1"], "conflicting forward modes"),
+        (["--allow-invalid-key", "--allow-invalid-key", "1"], "duplicate invalid-key override"),
     ]
 
     for args, label in rejection_cases:
@@ -986,6 +1201,15 @@ def main() -> int:
     )
 
     test_leading_zero_integer_forms(bin_path)
+
+    test_private_spend_key_validation(
+        bin_path=bin_path,
+        words=words,
+        prefix_length=prefix_length,
+        show_chunk_details=show_chunk_details,
+    )
+
+    test_random_generation(bin_path)
 
     test_rejection_cases(bin_path, words)
 
